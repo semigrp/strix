@@ -95,6 +95,45 @@ function cmdGate(dir: string): void {
   console.error(`\n✓ all gates green. marker: ${join(ctx.gitDir, MARKER)} = ${ctx.sha.slice(0, 8)}`);
 }
 
+// A `cd <dir> && ... && git push` command carries no `-C`, so the harness's
+// reported cwd (the session's directory) is not necessarily where `push` runs:
+// a subshell that `cd`s first leaves the parent cwd untouched. Walk the
+// &&-joined segments in order, tracking the running directory through every
+// `cd` (relative paths resolve against the previous segment's directory,
+// absolute paths replace it outright), and remember the last one that is
+// itself a git checkout. That is the best guess for where `push` will fire.
+function resolveCdChain(command: string, cwd: string): string {
+  let pwd = cwd;
+  let lastGitDir = '';
+  for (const raw of command.split('&&')) {
+    const m = raw.trim().match(/^cd\s+("[^"]*"|'[^']*'|\S+)/);
+    if (!m) continue;
+    const path = m[1].replace(/^["']|["']$/g, '');
+    pwd = path.startsWith('/') ? path : join(pwd, path);
+    if (gitCtx(pwd)) lastGitDir = pwd;
+  }
+  return lastGitDir || cwd;
+}
+
+// A same-repository sibling worktree, gated green at the exact sha this push
+// carries, turns a bare denial into an actionable suggestion.
+function findGatedSibling(ctx: Ctx): string | null {
+  try {
+    const list = execSync(`git -C "${ctx.root}" worktree list --porcelain`, { encoding: 'utf8' });
+    const worktrees = list.split(/\n\n+/)
+      .map((block) => block.match(/^worktree (.+)$/m)?.[1])
+      .filter((p): p is string => !!p && p !== ctx.root);
+    for (const wt of worktrees) {
+      const wtCtx = gitCtx(wt);
+      if (!wtCtx || wtCtx.sha !== ctx.sha) continue;
+      const green = [join(wtCtx.gitDir, MARKER), join(wtCtx.gitDir, LEGACY_MARKER)]
+        .some((p) => existsSync(p) && readFileSync(p, 'utf8').trim() === wtCtx.sha);
+      if (green) return wt;
+    }
+  } catch { /* best-effort suggestion only — never blocks the guard */ }
+  return null;
+}
+
 // ---------- pregate (PreToolUse hook) ----------
 // stdin: Claude Code PreToolUse JSON. Denies `git push` when HEAD does not
 // match the marker. Fail-open on anything that is not clearly an ungated push
@@ -110,7 +149,7 @@ function cmdPregate(): void {
   if (!/\bgit\s+push\b/.test(command) || /--dry-run\b/.test(command)) process.exit(0);
 
   const cflag = command.match(/\bgit\s+-C\s+("[^"]+"|\S+)\s+push/);
-  const dir = cflag ? cflag[1].replace(/^"|"$/g, '') : cwd;
+  const dir = cflag ? cflag[1].replace(/^"|"$/g, '') : resolveCdChain(command, cwd);
   const ctx = gitCtx(dir);
   if (!ctx) process.exit(0); // no git context — stay out of the way
 
@@ -132,15 +171,21 @@ function cmdPregate(): void {
       }) + '\n');
     } catch { /* logging must never break the guard */ }
   }
+  const sibling = findGatedSibling(ctx);
+  const suggestion = sibling
+    ? ` A sibling worktree of this repository is already gated at this exact commit: ` +
+      `run \`git -C ${sibling} push\` instead.`
+    : '';
   console.log(JSON.stringify({
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
       permissionDecision: 'deny',
       permissionDecisionReason:
         `pre-push gate: HEAD ${ctx.sha.slice(0, 8)} has not passed the quality gates ` +
-        `(marker=${passed.slice(0, 8) || 'none'}). Run \`node ${process.argv[1]} gate ${ctx.root}\` in its own ` +
-        `command, confirm all gates are green, then push. Never chain gate and push in one ` +
-        `command. If you must push without gates, ask the human.`,
+        `(marker=${passed.slice(0, 8) || 'none'}) in ${ctx.root}.${suggestion} Run ` +
+        `\`node ${process.argv[1]} gate ${ctx.root}\` in its own command, confirm all gates are ` +
+        `green, then push. Never chain gate and push in one command. If you must push without ` +
+        `gates, ask the human.`,
     },
   }));
   process.exit(0);

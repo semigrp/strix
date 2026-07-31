@@ -102,5 +102,57 @@ const legacyLog = join(TMP, 'legacy-guard.jsonl');
 spawnSync('node', [CLI, 'pregate'], { input: hookInput('git push'), env: { ...process.env, OURO_GUARD_LOG: legacyLog } });
 assert.ok(existsSync(legacyLog) && readFileSync(legacyLog, 'utf8').includes('pre-push-gate'));
 
+// --- cd-chain resolution: `cd <dir> && ... && git push` carries no -C, so the
+// harness cwd (a different directory) must not be trusted as the push target ---
+const chainHookInput = (command, cwd) => JSON.stringify({ tool_input: { command }, cwd });
+
+const cdRepo = join(TMP, 'cdchain');
+mkdirSync(cdRepo, { recursive: true });
+sh(`git -C ${cdRepo} init -q && git -C ${cdRepo} -c user.email=t@t -c user.name=t commit -q --allow-empty -m init`);
+writeFileSync(join(cdRepo, '.strix.json'), JSON.stringify({ gates: ['node -e "process.exit(0)"'] }));
+sh(`node ${CLI} gate ${cdRepo}`);
+
+// absolute cd target, unrelated cwd -> allowed on the cd target's own marker
+r = spawnSync('node', [CLI, 'pregate'], { input: chainHookInput(`cd ${cdRepo} && npm test && git push`, TMP) });
+assert.strictEqual(r.stdout.toString().trim(), '', 'gated push via absolute cd chain must be allowed');
+
+// relative cd, resolved against the reported cwd
+r = spawnSync('node', [CLI, 'pregate'], { input: chainHookInput('cd cdchain && git push', TMP) });
+assert.strictEqual(r.stdout.toString().trim(), '', 'relative cd chain resolved against cwd must be allowed');
+
+// quoted cd path (spaces) must still be parsed
+const spacedRepo = join(TMP, 'cd chain');
+mkdirSync(spacedRepo, { recursive: true });
+sh(`git -C "${spacedRepo}" init -q && git -C "${spacedRepo}" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init`);
+writeFileSync(join(spacedRepo, '.strix.json'), JSON.stringify({ gates: ['node -e "process.exit(0)"'] }));
+sh(`node ${CLI} gate "${spacedRepo}"`);
+r = spawnSync('node', [CLI, 'pregate'], { input: chainHookInput(`cd "${spacedRepo}" && git push`, TMP) });
+assert.strictEqual(r.stdout.toString().trim(), '', 'quoted cd path with a space must be allowed');
+
+// the last cd segment wins when several are chained
+const ungatedDir = join(TMP, 'ungated');
+mkdirSync(ungatedDir, { recursive: true });
+sh(`git -C ${ungatedDir} init -q && git -C ${ungatedDir} -c user.email=t@t -c user.name=t commit -q --allow-empty -m init`);
+r = spawnSync('node', [CLI, 'pregate'], { input: chainHookInput(`cd ${ungatedDir} && cd ${cdRepo} && git push`, TMP) });
+assert.strictEqual(r.stdout.toString().trim(), '', 'the last cd segment must win when several are chained');
+
+// a genuinely ungated tree reached via cd is still rejected
+r = spawnSync('node', [CLI, 'pregate'], { input: chainHookInput(`cd ${ungatedDir} && git push`, TMP) });
+assert.match(r.stdout.toString(), /deny/, 'an ungated tree reached via cd chain must still be denied');
+
+// --- actionable rejection: a gated sibling worktree of the same repo is named in the deny message ---
+const wtMain = join(TMP, 'wt-main');
+mkdirSync(wtMain, { recursive: true });
+sh(`git -C ${wtMain} init -q -b main && git -C ${wtMain} -c user.email=t@t -c user.name=t commit -q --allow-empty -m init`);
+const wtSibling = join(TMP, 'wt-sibling');
+sh(`git -C ${wtMain} worktree add -q ${wtSibling} -b sibling`);
+writeFileSync(join(wtSibling, '.strix.json'), JSON.stringify({ gates: ['node -e "process.exit(0)"'] }));
+sh(`node ${CLI} gate ${wtSibling}`);
+
+r = spawnSync('node', [CLI, 'pregate'], { input: chainHookInput('git push', wtMain) });
+const wtOut = r.stdout.toString();
+assert.match(wtOut, /deny/, 'the ungated main worktree must still be denied');
+assert.ok(wtOut.includes(`git -C ${wtSibling} push`), 'denial must suggest pushing from the gated sibling worktree');
+
 rmSync(TMP, { recursive: true, force: true });
 console.log('smoke: ok');
